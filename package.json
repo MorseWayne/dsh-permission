@@ -1,0 +1,74 @@
+{
+  "name": "@morsewayne/dsh-permission",
+  "version": "0.1.0",
+  "description": "Tiered approvals for local development in DeepSeek Harness.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./client": "./dist/client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "icon": "./icon.svg",
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES*"
+  ],
+  "engines": {
+    "node": ">=24",
+    "dsh": "0.2.3-alpha.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "pretest": "npm run build",
+    "test": "node --experimental-transform-types --test 'test/*.test.ts'",
+    "check": "npm run typecheck && npm test",
+    "test:offline": "node scripts/verify-offline.mjs",
+    "check:profile": "node scripts/check-profile.mjs"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.0-alpha.2",
+    "@deepseek-ai/cordis-plugin-timer": "1.3.0-alpha.2",
+    "@deepseek-ai/dsh-agent": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-connection": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-client-store": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-llm": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-permission-presets": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-session": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-user-approval": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-user-questions": "0.2.3-alpha.3",
+    "@deepseek-ai/dsh-working-directory": "0.2.3-alpha.3",
+    "@types/node": "24.19.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "immer": "10.1.1",
+    "prettier": "3.6.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tsdown": "0.22.14",
+    "typescript": "5.9.3",
+    "zustand": "4.5.7"
+  }
+}

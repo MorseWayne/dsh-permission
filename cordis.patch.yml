@@ -1,0 +1,23 @@
+- insert:
+    - id: tiered-approval-gate
+      name: '@morsewayne/dsh-permission'
+
+# DSH 0.2.3-alpha.3 replaces the preset table. Keep the stock rows;
+# Auto review is owned by its integration, not a configurable row.
+- id: permission
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      tiered-approval:
+        sandbox: workspace-write
+        approval: ask
+        name: 分级审批
+        description: 常规操作直接放行，其余按风险交给模型、问你或拦截
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
