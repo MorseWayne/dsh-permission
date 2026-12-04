@@ -2,10 +2,12 @@ import type {
   AuditResponse,
   Model,
   ModelsResponse,
-  Policy,
   SettingsRequest,
   SettingsView,
   TestModelResponse,
+  RulePreview,
+  SettingsPreviewRequest,
+  SettingsSaveRequest,
 } from './types.ts'
 
 /** Document-relative same-origin settings endpoint owned by the Host plugin. */
@@ -34,16 +36,8 @@ export class SettingsApiError extends Error {
 
 export interface SettingsClient {
   load(sessionId: string | null, signal?: AbortSignal): Promise<SettingsView>
-  save(
-    params: {
-      sessionId: string | null
-      revision: number
-      projectRoot: string | null
-      config: Policy
-      projectPreferences: string | null
-    },
-    signal?: AbortSignal,
-  ): Promise<SettingsView>
+  save(params: Omit<SettingsSaveRequest, 'op'>, signal?: AbortSignal): Promise<SettingsView>
+  preview(params: Omit<SettingsPreviewRequest, 'op'>, signal?: AbortSignal): Promise<RulePreview>
   clearGrants(
     params: {
       sessionId: string | null
@@ -107,7 +101,10 @@ export function createSettingsClient(fetchImpl: FetchLike = defaultFetch): Setti
     load(sessionId, signal) {
       return postSettings<SettingsView>(fetchImpl, { op: 'load', sessionId }, signal)
     },
-    save({ sessionId, revision, projectRoot, config, projectPreferences }, signal) {
+    save(
+      { sessionId, revision, projectRoot, config, projectPreferences, globalRules, projectRules },
+      signal,
+    ) {
       return postSettings<SettingsView>(
         fetchImpl,
         {
@@ -131,6 +128,28 @@ export function createSettingsClient(fetchImpl: FetchLike = defaultFetch): Setti
             preferences: config.preferences,
           },
           projectPreferences,
+          ...(globalRules !== undefined ? { globalRules } : {}),
+          ...(projectRules !== undefined ? { projectRules } : {}),
+        },
+        signal,
+      )
+    },
+    preview(
+      { sessionId, revision, projectRoot, config, globalRules, projectRules, operation, path },
+      signal,
+    ) {
+      return postSettings<RulePreview>(
+        fetchImpl,
+        {
+          op: 'preview',
+          sessionId,
+          revision,
+          projectRoot,
+          config,
+          globalRules,
+          projectRules,
+          operation,
+          path,
         },
         signal,
       )

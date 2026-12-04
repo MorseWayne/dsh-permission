@@ -3,6 +3,7 @@ import { lstat, mkdir, open, realpath, rename, stat, unlink } from 'node:fs/prom
 import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, join, normalize, parse } from 'node:path'
+import { parseRules, type FileRule, type RuleSets } from '../../shared/rules.ts'
 import {
   defaultPolicy,
   exact,
@@ -18,22 +19,36 @@ interface Project {
   root: string
   preferences: string | null
   grants: string[]
+  rules: FileRule[]
 }
 interface State {
-  version: 1
+  version: 2
   revision: number
   config: Policy
   projects: Project[]
+  globalRules: FileRule[]
 }
-const blank = (): State => ({ version: 1, revision: 0, config: defaultPolicy(), projects: [] })
+const blank = (): State => ({
+  version: 2,
+  revision: 0,
+  config: defaultPolicy(),
+  projects: [],
+  globalRules: [],
+})
 const MAX_BYTES = 2 * 1024 * 1024
 const digest = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s)
 const missing = (e: unknown, code = 'ENOENT') => (e as NodeJS.ErrnoException)?.code === code
 function readState(v: unknown): State {
+  if (!object(v)) return invalid()
+  const legacy = v.version === 1
   if (
-    !object(v) ||
-    !exact(v, ['version', 'revision', 'config', 'projects']) ||
-    v.version !== 1 ||
+    !exact(
+      v,
+      legacy
+        ? ['version', 'revision', 'config', 'projects']
+        : ['version', 'revision', 'config', 'projects', 'globalRules'],
+    ) ||
+    (!legacy && v.version !== 2) ||
     !Number.isSafeInteger(v.revision) ||
     Number(v.revision) < 0 ||
     !Array.isArray(v.projects) ||
@@ -43,7 +58,7 @@ function readState(v: unknown): State {
   const projects = v.projects.map((p) => {
     if (
       !object(p) ||
-      !exact(p, ['root', 'preferences', 'grants']) ||
+      !exact(p, legacy ? ['root', 'preferences', 'grants'] : ['root', 'preferences', 'grants', 'rules']) ||
       typeof p.root !== 'string' ||
       !isAbsolute(p.root) ||
       normalize(p.root) !== p.root ||
@@ -57,13 +72,30 @@ function readState(v: unknown): State {
       root: p.root,
       preferences: p.preferences === null ? null : preference(p.preferences),
       grants: p.grants as string[],
+      rules: legacy ? [] : parseRules(p.rules),
     }
   })
   if (new Set(projects.map((p) => p.root)).size !== projects.length) return invalid()
   const config = parsePolicy(v.config)
   for (const d of config.trustedDirs)
     if (!isAbsolute(d.path) || normalize(d.path) !== d.path || parse(d.path).root === d.path) return invalid()
-  return { version: 1, revision: Number(v.revision), config, projects }
+  return {
+    version: 2,
+    revision: Number(v.revision),
+    config,
+    projects,
+    globalRules: legacy ? [] : parseRules(v.globalRules),
+  }
+}
+/** Keep legacy installations rollback-compatible until a new rule actually exists. */
+function serializable(s: State) {
+  if (s.globalRules.length || s.projects.some((p) => p.rules.length)) return s
+  return {
+    version: 1,
+    revision: s.revision,
+    config: s.config,
+    projects: s.projects.map(({ rules: _, ...p }) => p),
+  }
 }
 function privateNode(st: { mode: number; uid: number }, kind: 'file' | 'dir') {
   if (
@@ -78,11 +110,15 @@ async function canonicalRoot(root: string) {
   if (!(await stat(resolved)).isDirectory()) return invalid()
   return resolved
 }
-async function normalizeTrusted(config: Policy) {
+async function normalizeTrusted(config: Policy, previous: Policy['trustedDirs']) {
   const roots = new Set<string>()
   for (const d of config.trustedDirs) {
     try {
-      d.path = await canonicalRoot(d.path)
+      // Already-saved paths are pinned canonical names. Re-canonicalizing an
+      // unchanged row after a directory becomes a symlink would trust a new tree
+      // merely because the owner saved an unrelated file rule. The native guard
+      // independently rechecks these pinned names at execution time.
+      if (!previous.some((p) => p.path === d.path)) d.path = await canonicalRoot(d.path)
     } catch {
       throw new SettingsError('受信任目录必须是已存在的绝对目录。')
     }
@@ -95,7 +131,7 @@ function project(s: State, root: string): Project {
   let p = s.projects.find((p) => p.root === root)
   if (!p) {
     if (s.projects.length >= 256) throw new SettingsError('项目数量已达上限。')
-    p = { root, preferences: null, grants: [] }
+    p = { root, preferences: null, grants: [], rules: [] }
     s.projects.push(p)
   }
   return p
@@ -132,7 +168,7 @@ export class ConfigStore {
       throw new SettingsError('无法安全读取分级审批配置，已停止使用该配置。', 503)
     }
   }
-  private change(f: (s: State) => void | Promise<void>) {
+  private change(f: (s: State) => void | Promise<void>, beforeCommit?: () => Promise<void>) {
     const write = async () => {
       await this.directory(true)
       const lock = join(this.dir, 'config.lock')
@@ -146,7 +182,7 @@ export class ConfigStore {
         await f(state)
         state.revision++
         readState(state)
-        const json = JSON.stringify(state, null, 2) + '\n'
+        const json = JSON.stringify(serializable(state), null, 2) + '\n'
         if (Buffer.byteLength(json) > MAX_BYTES) throw new SettingsError('配置已达容量上限。')
         const out = await open(tmp, 'wx', 0o600)
         try {
@@ -155,6 +191,8 @@ export class ConfigStore {
         } finally {
           await out.close()
         }
+        // The owner may have switched projects while this save waited on I/O.
+        if (beforeCommit) await beforeCommit()
         await rename(tmp, join(this.dir, 'config.json'))
         return state
       } finally {
@@ -180,6 +218,8 @@ export class ConfigStore {
       projectRoot: root,
       projectPreferences: p?.preferences ?? null,
       grantCount: p?.grants.length ?? 0,
+      globalRules: s.globalRules,
+      projectRules: p?.rules ?? [],
     }
   }
   async load(root: string | null) {
@@ -187,20 +227,53 @@ export class ConfigStore {
   }
   async effective(root: string) {
     const v = await this.load(root)
-    return { ...v.config, preferences: v.projectPreferences ?? v.config.preferences }
+    return {
+      ...v.config,
+      preferences: v.projectPreferences ?? v.config.preferences,
+      // Empty settings must preserve hashes of existing grants from v0.1.
+      ...(v.globalRules.length ? { globalRules: v.globalRules } : {}),
+      ...(v.projectRules.length ? { projectRules: v.projectRules } : {}),
+    }
   }
-  async save(root: string | null, revision: number, value: unknown, override: unknown) {
+  async preparePolicy(value: unknown, previous: Policy['trustedDirs']) {
     const config = parsePolicy(value)
-    await normalizeTrusted(config)
+    await normalizeTrusted(config, previous)
+    return config
+  }
+  async save(
+    root: string | null,
+    revision: number,
+    value: unknown,
+    override: unknown,
+    rules?: RuleSets,
+    beforeCommit?: () => Promise<void>,
+  ) {
+    // Validate before creating a lock or directory. The commit rechecks the same
+    // revision under lock, so these canonical pins cannot come from a stale edit.
+    const snapshot = await this.read()
+    this.checkRevision(snapshot, revision)
+    const config = await this.preparePolicy(value, snapshot.config.trustedDirs)
+    const lists = rules && {
+      globalRules: parseRules(rules.globalRules),
+      projectRules: parseRules(rules.projectRules),
+    }
     const canonical = root === null ? null : await canonicalRoot(root)
     const pref = override === null ? null : preference(override)
     if (canonical === null && pref !== null) throw new SettingsError('当前没有可保存项目偏好的会话。')
+    if (canonical === null && lists?.projectRules.length)
+      throw new SettingsError('选择一个项目会话后才能保存项目规则。')
     const s = await this.change((s) => {
       this.checkRevision(s, revision)
       s.config = config
+      // Old client payloads omit both lists. They must never erase persisted rules.
+      if (lists) {
+        s.globalRules = lists.globalRules
+        if (canonical !== null && (lists.projectRules.length || s.projects.some((p) => p.root === canonical)))
+          project(s, canonical).rules = lists.projectRules
+      }
       if (canonical !== null && (pref !== null || s.projects.some((p) => p.root === canonical)))
         project(s, canonical).preferences = pref
-    })
+    }, beforeCommit)
     return this.view(s, canonical)
   }
   private checkRevision(s: State, revision: number) {
@@ -219,13 +292,13 @@ export class ConfigStore {
       p.grants = [...p.grants.filter((k) => k !== key).slice(-127), key]
     })
   }
-  async clearGrants(root: string, revision: number) {
+  async clearGrants(root: string, revision: number, beforeCommit?: () => Promise<void>) {
     const real = await canonicalRoot(root)
     const s = await this.change((s) => {
       this.checkRevision(s, revision)
       const p = s.projects.find((p) => p.root === real)
       if (p) p.grants = []
-    })
+    }, beforeCommit)
     return this.view(s, real)
   }
   private marker(id: string) {

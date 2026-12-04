@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { mountGate } from './adapter/dsh/gate.ts'
+import { releaseOwner } from './adapter/dsh/gate-owner.ts'
 import { RecentDecisions, settingsRoute } from './adapter/dsh/settings.ts'
 import { ConfigStore } from './adapter/dsh/store.ts'
 import { linkedBundleRoots } from './core/linked-roots.ts'
@@ -19,11 +20,12 @@ export function apply(ctx: Context) {
     markChildScope: (id: string, active: boolean) => store.markChildScope(id, active),
   }
   const profile = ctx.get('profileContext') as { dir?: string } | undefined
+  const linkedRoots = () => linkedBundleRoots(profile?.dir ?? process.env.DSH_PROFILE_DIR)
   mountGate(ctx, {
     ...persistence,
     getConfig: async (root) => ({
       ...(await store.effective(root)),
-      protectedWriteDirs: await linkedBundleRoots(profile?.dir ?? process.env.DSH_PROFILE_DIR),
+      protectedWriteDirs: await linkedRoots(),
     }),
     reviewer,
     hasGrant: (root, key) => store.hasGrant(root, key),
@@ -33,10 +35,15 @@ export function apply(ctx: Context) {
     audit: (r) => audit.add(r),
   })
   ctx.inject(['connection'], (c) => {
+    const previewProtection = [...releaseOwner(ctx).protectedDirs, ...persistence.protectedDirs]
     c.connection.fetch.register(
       settingsRoute({
         store,
         audit,
+        previewEnvironment: async () => ({
+          protectedDirs: previewProtection,
+          protectedWriteDirs: await linkedRoots(),
+        }),
         models: reviewer.models,
         test: reviewer.test,
         defaultPreset: () => ctx.permissionPresets.defaultPreset,

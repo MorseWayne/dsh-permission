@@ -1,4 +1,4 @@
-import { lstat, opendir, realpath } from 'node:fs/promises'
+import { lstat, opendir, readlink, realpath } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import type { BigIntStats } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -13,9 +13,13 @@ export function inside(root: string, target: string): boolean {
   const rel = path.relative(root, target)
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
 }
-// Resolve symlinks (including dangling ones) component by component. A lexical
+// Only a demonstrated structural impossibility may deactivate the physical
+// side of a rule. Link loops, permissions, resource limits and I/O are not it.
+class NonresolvingPath extends Error {}
+
+// Resolve symlinks component by component. A lexical
 // normalize of `link/../x` before resolving `link` is not kernel traversal.
-async function resolveParts(abs: string, depth = 0): Promise<string> {
+async function resolveParts(abs: string, depth = 0, forRule = false): Promise<string> {
   if (depth > 32 || abs.length > 8192) throw Error('path limit')
   const root = path.parse(abs).root
   const parts = abs.slice(root.length).split(path.sep).filter(Boolean)
@@ -27,14 +31,29 @@ async function resolveParts(abs: string, depth = 0): Promise<string> {
     if (part === '..') { current = path.dirname(current); continue }
     current = path.join(current, part)
     let info
-    try { info = await lstat(current) } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; throw e }
-    // Fail closed on dangling symlinks; realpath must certify the referent.
-    if (info.isSymbolicLink()) {
-      current = await realpath(current)
-      if (parts.slice(i + 1).includes('..')) throw Error('ambiguous traversal')
-      return resolveParts([current, ...parts.slice(i + 1)].join(path.sep), depth + 1)
+    try { info = await lstat(current) } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+      const suffix = parts.slice(i + 1)
+      if (suffix.includes('..')) throw new NonresolvingPath('missing parent traversal')
+      // A missing ancestor has no existing symlink children. Append the
+      // already-bounded suffix without an ENOENT syscall per component.
+      return path.join(current, ...suffix)
     }
-    if (i < parts.length - 1 && !info.isDirectory()) throw Error('non-directory parent')
+    if (info.isSymbolicLink()) {
+      const suffix = parts.slice(i + 1)
+      if (suffix.includes('..')) throw Error('ambiguous traversal')
+      let parent: string
+      try { parent = await realpath(current) } catch (e) {
+        // Operations may NEVER follow a dangling link. For a *restriction*
+        // only, bind its future target too: a direct write there could make
+        // the link live. Preserve physical traversal of its raw link text.
+        if (!forRule || (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+        const target = await readlink(current)
+        parent = path.isAbsolute(target) ? target : `${path.dirname(current)}${path.sep}${target}`
+      }
+      return resolveParts([parent, ...suffix].join(path.sep), depth + 1, forRule)
+    }
+    if (i < parts.length - 1 && !info.isDirectory()) throw new NonresolvingPath('non-directory parent')
   }
   return current
 }
@@ -59,17 +78,20 @@ function packageDir(): string {
   return path.dirname(fileURLToPath(import.meta.url))
 }
 
-export type FileTarget = { abs: string; kind: 'file' | 'directory' | 'absent'; scope: 'workspace' | 'trusted' | 'readonly' | 'outside' }
+export type FileTarget = { abs: string; lexical: string; kind: 'file' | 'directory' | 'absent'; scope: 'workspace' | 'trusted' | 'readonly' | 'outside' }
 export class PathGate {
   readonly cwd: string
   readonly root: string
+  private readonly sourceCwd: string
+  private readonly sourceRoot: string
   readonly trusted: { path: string; mode: 'read' | 'write' }[]
   readonly reserved: string[]
   readonly writeReserved: string[]
   private readonly scopeHash = createHash('sha256')
-  private constructor(cwd: string, root: string, trusted: PathGate['trusted'], reserved: string[], writeReserved: string[]) {
+  private constructor(cwd: string, root: string, trusted: PathGate['trusted'], reserved: string[], writeReserved: string[], sourceCwd: string, sourceRoot: string) {
     this.cwd = cwd; this.root = root; this.trusted = trusted; this.reserved = reserved; this.writeReserved = writeReserved
-    this.scopeHash.update(JSON.stringify([cwd, root, trusted, reserved, writeReserved]))
+    this.sourceCwd = sourceCwd; this.sourceRoot = sourceRoot
+    this.scopeHash.update(JSON.stringify([cwd, root, trusted, reserved, writeReserved, sourceCwd, sourceRoot]))
   }
   fingerprint(): string { return this.scopeHash.copy().digest('hex') }
   private record(p: string, st?: BigIntStats): void {
@@ -101,10 +123,10 @@ export class PathGate {
     for (const [list, out] of [[dirs, reserved], [writeDirs, writeReserved]] as const) {
       for (const d of list) { out.add(path.resolve(d)); try { out.add(await realpath(d)) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e } }
     }
-    return new PathGate(cwd, root, trusted, [...reserved], [...writeReserved])
+    return new PathGate(cwd, root, trusted, [...reserved], [...writeReserved], input.cwd, path.resolve(input.workspaceRoot))
   }
 
-  async inspect(raw: unknown, write = false, cwd = this.cwd): Promise<FileTarget | GuardResult> {
+  async inspect(raw: unknown, write = false, cwd = this.sourceCwd): Promise<FileTarget | GuardResult> {
     let abs: string
     try {
       const literal = rawAbsolute(cwd, raw)
@@ -131,8 +153,21 @@ export class PathGate {
       }
       const t = this.trusted.find(d => inside(d.path, abs))
       const scope = t ? write && t.mode === 'read' ? 'readonly' : 'trusted' : inside(this.root, abs) ? 'workspace' : 'outside'
-      return { abs, scope, kind }
+      const spelled = path.resolve(literal)
+      const lexical = inside(this.sourceRoot,spelled) ? path.join(this.root,path.relative(this.sourceRoot,spelled)) : spelled
+      return { abs, lexical, scope, kind }
     } catch { return invalidPath() }
+  }
+
+  // `prefix` is a validated workspace-relative rule prefix, never raw args.
+  // Capture its target to bind restrictions across symlink aliases, including
+  // a nonexistent leaf below an existing linked directory.
+  async resolveRuleAnchor(prefix: string): Promise<string | undefined> {
+    try { return await resolveParts(path.join(this.root, prefix), 0, true) }
+    catch (e) {
+      if (e instanceof NonresolvingPath || (e as NodeJS.ErrnoException).code === 'ENOTDIR') return undefined
+      throw e
+    }
   }
 
   // A narrowly defined review lane: a visible, normal, single project file in
@@ -146,11 +181,12 @@ export class PathGate {
     try { const st = await lstat(marker, { bigint: true }); this.record(marker, st); return st.isDirectory() } catch { return false }
   }
 
-  async directoryEntries(t: FileTarget, includeHidden: boolean, recursive: boolean, options: { nativeGlob?: boolean; suffix?: string } = {}): Promise<GuardResult> {
+  async directoryEntries(t: FileTarget, includeHidden: boolean, recursive: boolean, options: { nativeGlob?: boolean; suffix?: string; policyBasename?:string; filePolicy?: (target:FileTarget) => Promise<GuardResult | undefined> } = {}): Promise<GuardResult> {
     const unbounded = () => decision('deny', 'unbounded_search', 'Search a specific ordinary file or a smaller, verified clean directory.')
     if (t.scope === 'outside') return unbounded()
     const todo = [t.abs], end = performance.now() + 250
     let count = 0
+    const checked: FileTarget[] = []
     while (todo.length) {
       const d = todo.pop()!
       this.record(d, await lstat(d, { bigint: true }))
@@ -168,9 +204,24 @@ export class PathGate {
         if (sensitiveName(child.name) && !(child.name === 'node_modules' && child.isDirectory() && !recursive) || this.reserved.includes(p)) return protectedPath()
         if (child.isDirectory()) { if (recursive) todo.push(p) }
         else if (!child.isFile()) return unbounded()
-        else { const st = await lstat(p, { bigint: true }); if (!st.isFile() || st.nlink !== 1n) return unbounded(); this.record(p, st) }
+        else {
+          const st = await lstat(p, { bigint: true }); if (!st.isFile() || st.nlink !== 1n) return unbounded(); this.record(p, st)
+          // Native --glob=<simple literal basename> selects this exact leaf
+          // at any depth. Narrow *only rule candidates*, not the hard scan.
+          if (options.filePolicy && (!options.policyBasename || child.name === options.policyBasename)) checked.push({abs:p, lexical:path.join(t.lexical, path.relative(t.abs,p)), kind:'file', scope:t.scope})
+        }
       }
     }
+    // Hard checks across the whole tree precede any custom decision. Only the
+    // same actual candidate files admitted by traversal (never merely names
+    // in an ignored directory or a suffix-pruned leaf) participate.
+    let restriction: GuardResult | undefined
+    if (options.filePolicy) for (const file of checked) {
+      const r = await options.filePolicy(file)
+      if (r?.action === 'deny') return {...r,summary:'A file rule denies this directory search. Search a permitted file directly or use a narrower literal filter.'}
+      if (r?.action === 'ask' && !restriction) restriction = r
+    }
+    if (restriction) return restriction
     return decision('allow', 'bounded_search', 'The search is confined to checked entries without recognized sensitive names.')
   }
 }

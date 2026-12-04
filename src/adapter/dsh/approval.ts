@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import type { ApprovalRequest, ApprovalOutcome } from '@deepseek-ai/dsh-user-approval';
 import type {} from '@deepseek-ai/dsh-user-questions';
+import type { GuardResult } from '../../core/guard-types.ts';
 import { randomUUID } from 'node:crypto';
 
 export function fields(input: unknown): Record<string,unknown> {
@@ -24,10 +25,30 @@ function endpoint(value:unknown) {
 }
 
 interface Display {en:string; zh:string; 'zh-CN':string; [locale:string]:string}
+
+/** A selector is owner-entered data, not part of a denial, audit or reviewer prompt.
+ * Render only simple printable relative patterns. Unusual/control/Markdown strings,
+ * URLs and token-like material collapse to the scope/action label instead. */
+export function ruleDetail(view:Display,rule:NonNullable<GuardResult['matchedRule']>,tool:string,showPattern=true):Display {
+  const project=rule.scope==='project';
+  // Only known read operands of literal Bash commands can receive a matching
+  // rule. Opaque commands cannot acquire any file rule or review privilege.
+  const read=['read','read_image','grep','glob','bash'].includes(tool);
+  const enAction={ask:'Ask for each call',review:'Ask the review model',allow:'Allow',deny:'Deny'}[rule.action];
+  const zhAction={ask:'每次询问我',review:'由模型审批',allow:'放行',deny:'拦截'}[rule.action];
+  const safe = showPattern && typeof rule.pattern==='string' && rule.pattern.length<=200 && /^[\p{L}\p{N} ._\/-]+(?:\/\*\*)?$/u.test(rule.pattern) &&
+    !rule.pattern.startsWith('/') && !rule.pattern.split('/').includes('..') && !/(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza)[\w-]{5,}|[A-Za-z0-9_=-]{28,}/iu.test(rule.pattern);
+  const pattern=safe ? ` · ${rule.pattern}` : '';
+  const en=`${project?'Project':'Global'} file rule · ${read?'read':'write'} · ${enAction}${pattern}`;
+  const zh=`${project?'项目':'全局'}文件规则 · ${read?'读取':'写入'} · ${zhAction}${pattern}`;
+  return {en:`${en}\n${view.en}`,zh:`${zh}\n${view.zh}`,'zh-CN':`${zh}\n${view['zh-CN']}`};
+}
 const whyZh:Record<string,string> = {
   outside_read:'文件不在工作区或可信目录内。',outside_write:'此次写入超出了工作区或可信目录。',read_only_trust:'目标只被信任用于读取。',sandbox_escalation:'工具为此次操作申请更宽的文件权限；只影响本次调用。',
   unknown_tool:'未能验证此工具的静态策略，请确认其用途和影响。',unverified_execution_world:'无法确认工具来源或执行环境与本机文件系统一致。',opaque_shell:'无法证明整条命令仅执行已知的低风险操作。',
-  publish_files:'此操作会向用户展示或共享文件。',batch_mutation:'此次操作会修改多项目标。',
+  publish_files:'此操作会向用户展示或共享文件。',batch_mutation:'此次操作会修改多项目标。',file_rule_ask:'命中的文件规则要求逐次人工确认，此次批准不会被记住。',
+  restricted_read_channel:'命中的规则要求模型审批，但这种读取方式不支持单文件审批。请改用直接文件读取，或人工确认此次操作。',
+  unreviewable_file_rule:'此次调用不具备单个普通文件的审批证据，需要人工确认。',
 };
 export function preview(exec: ToolExecution, cwd:string, summary:string, remember:boolean,segments?:string[],code='unknown_tool'): Display {
   const a = fields(exec.arguments);
@@ -88,12 +109,14 @@ export function humanApprover(ctx:Context) {
       return 'unavailable';
     }
   },{prepend:true});
-  return async (exec:ToolExecution,code:string,detail:Display,remember:boolean,signal:AbortSignal) => {
+  return async (exec:ToolExecution,code:string,detail:Display,remember:boolean,signal:AbortSignal,rule?:GuardResult['matchedRule']) => {
     const service = ctx.get('approval');
     if (!service || !exec.agent) return {outcome:'unavailable' as const};
     const req:ApprovalRequest = {agent:exec.agent,toolName:exec.name,callId:exec.callId,
-      reason:`Tiered approval: ${code}`,displayReason:{...detail},signal};
-    const p:Pending = {detail,remember};
+      reason:`Tiered approval: ${code}`,displayReason:rule ? ruleDetail(detail,rule,exec.name,false) : detail,signal};
+    // Omit owner selectors from the request passed to channel-neutral approval
+    // answerers (they may be machine-backed). Only the blocking owner card gets one.
+    const p:Pending = {detail:rule ? ruleDetail(detail,rule,exec.name) : detail,remember};
     pending.set(req,p);
     try { const outcome = await service.request(req); return {outcome,chosen:p.chosen}; }
     finally { pending.delete(req); }

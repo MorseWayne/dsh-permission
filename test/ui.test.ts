@@ -37,6 +37,8 @@ function sampleView(overrides: Partial<SettingsView> = {}): SettingsView {
     projectRoot: '/workspace/app',
     projectPreferences: null,
     grantCount: 2,
+    globalRules: [],
+    projectRules: [],
     currentPreset: 'tiered-approval',
     defaultPreset: 'workspace-write',
     ...overrides,

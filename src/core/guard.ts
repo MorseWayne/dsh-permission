@@ -3,6 +3,7 @@ import type { GuardInput, GuardResult } from './guard-types.ts'
 import { invalidPath, PathGate } from './paths.ts'
 import type { FileTarget } from './paths.ts'
 import { shellDecision } from './shell.ts'
+import { FileRules } from './guard-rules.ts'
 
 export type { GuardInput, GuardResult, GuardConfig } from './guard-types.ts'
 const unknown = () => decision('ask', 'unknown_tool', 'This tool has no verified static policy; human approval is required.')
@@ -59,11 +60,20 @@ async function classifyKnown(input: GuardInput, paths: PathGate): Promise<GuardR
   if (tool === 'apply_patch') {
     const ops = patchPaths(args.input)
     if (!ops) return invalid()
-    let result = decision('allow', 'scoped_write', 'All patch targets are within the configured write boundary.')
+    const checked: {t: FileTarget; baseline: GuardResult; remove: boolean}[] = []
     for (const op of ops) {
       const t = await paths.inspect(op.raw, true)
-      result = stronger(result, 'action' in t ? t : await fileDecision(paths, t, input, true, op.remove, ops.length === 1))
-      if (result.action === 'deny') break
+      if ('action' in t) return labelled(t)
+      const baseline = await fileDecision(paths, t, input, true, op.remove, ops.length === 1)
+      if (baseline.action === 'deny') return labelled(baseline)
+      checked.push({t,baseline,remove:op.remove})
+    }
+    // Inspect every static target before reporting *any* configurable match.
+    const rules = new FileRules(input.config, paths)
+    let result = decision('allow', 'scoped_write', 'All patch targets are within the configured write boundary.')
+    for (const {t, baseline, remove} of checked) {
+      const r = await rules.decide(t, 'write', baseline, ops.length === 1, remove)
+      result = result.action === r.action && !result.matchedRule && r.matchedRule ? r : stronger(result,r)
     }
     return labelled(result)
   }
@@ -78,13 +88,17 @@ async function classifyKnown(input: GuardInput, paths: PathGate): Promise<GuardR
       // that root. No alternation, negation, escaping, class or glob in prefix.
       const filter = tool === 'glob' ? args.pattern : args.include
       const simple = typeof filter === 'string' ? /^(?:([a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*)\/)?(?:\*\*\/)?\*\.([a-zA-Z0-9]+)$/.exec(filter) : null
+      const policyBasename = typeof filter === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}$/.test(filter) ? filter : undefined
       const root = args.path === undefined && simple?.[1] ? await paths.inspect(simple[1]) : t
       if ('action' in root) return root
       if (root.kind !== 'directory') return unsupportedSearch()
-      return labelled(await paths.directoryEntries(root, true, true, { nativeGlob: tool === 'glob', suffix: simple ? '.' + simple[2] : undefined }))
+      const rules = new FileRules(input.config, paths)
+      return labelled(await paths.directoryEntries(root, true, true, { nativeGlob: tool === 'glob', suffix: simple ? '.' + simple[2] : undefined,
+        policyBasename, filePolicy: rules.hasReadRestrictions() ? t => rules.restrictRead(t) : undefined }))
     }
     if (tool === 'glob' || search && t.kind !== 'file') return unsupportedSearch()
-    return labelled(await fileDecision(paths, t, input, write))
+    const baseline = await fileDecision(paths, t, input, write)
+    return labelled(await new FileRules(input.config, paths).decide(t, write ? 'write' : 'read', baseline, true, false))
   }
   if (tool === 'present') {
     if (!Array.isArray(args.files) || !args.files.length || args.files.length > 4) return invalid()

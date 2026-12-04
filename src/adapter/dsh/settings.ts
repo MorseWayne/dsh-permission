@@ -1,6 +1,8 @@
 import type { ConnectionFetchRoute } from '@deepseek-ai/dsh-client-connection'
 import { realpath } from 'node:fs/promises'
 import { ConfigStore } from './store.ts'
+import { classify } from '../../core/guard.ts'
+import { parseRules, type RulePreview } from '../../shared/rules.ts'
 import { exact, invalid, object, parseModel, SettingsError, type Model } from '../../shared/config.ts'
 
 export const SETTINGS_PATH = '/api/dsh-permission/settings'
@@ -40,6 +42,26 @@ interface SettingsDeps {
   models(signal: AbortSignal): Promise<Array<{ provider: string; model: string; efforts: string[] }>>
   test(model: Model, signal: AbortSignal): Promise<{ ok: boolean; reason: string }>
   audit: RecentDecisions
+  previewEnvironment?(): Promise<{ protectedDirs: string[]; protectedWriteDirs: string[] }>
+}
+const saveFields = ['op', 'sessionId', 'revision', 'projectRoot', 'config', 'projectPreferences']
+function checkedRules(v: Record<string, unknown>) {
+  try {
+    return { globalRules: parseRules(v.globalRules), projectRules: parseRules(v.projectRules) }
+  } catch {
+    throw new SettingsError('文件规则格式无效。请检查匹配路径、处理方式，以及是否有重复的规则。')
+  }
+}
+// A preview describes a concrete sample file, not a selector/glob and never an instruction.
+function samplePath(v: unknown): v is string {
+  return (
+    typeof v === 'string' &&
+    v.length > 0 &&
+    v.length <= 1024 &&
+    v.trim() === v &&
+    !/[\p{Cc}\p{Cf}\\:*?\[\]{}]/u.test(v) &&
+    v.split('/').every((s) => s !== '' && s !== '.' && s !== '..')
+  )
 }
 const MAX_BODY = 96 * 1024
 const headers = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }
@@ -118,13 +140,73 @@ export function settingsRoute(deps: SettingsDeps): ConnectionFetchRoute {
         const rev = v.revision
         if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 0) return invalid()
         req.signal.throwIfAborted()
+        const confirmProject = async () => {
+          if (id !== null) {
+            const now = deps.session(id)
+            if (!now || now.root !== session?.root || (await realpath(now.root)) !== root)
+              throw new SettingsError('当前会话或工作目录已改变，请重新载入。', 409)
+          }
+          req.signal.throwIfAborted()
+        }
+        if (
+          v.op === 'preview' &&
+          exact(v, [
+            'op',
+            'sessionId',
+            'revision',
+            'projectRoot',
+            'config',
+            'globalRules',
+            'projectRules',
+            'operation',
+            'path',
+          ])
+        ) {
+          if (!id || !root || !session) throw new SettingsError('预览需要一个已打开的项目会话。')
+          if (!samplePath(v.path) || (v.operation !== 'read' && v.operation !== 'write'))
+            throw new SettingsError('请输入具体文件的项目相对路径，例如 deploy/app.yml，不要输入通配符。')
+          const saved = await deps.store.load(root)
+          if (saved.revision !== rev) throw new SettingsError('设置已变更，请重新载入后再预览。', 409)
+          if (!deps.previewEnvironment) throw new SettingsError('不能核实当前宿主的保护范围，无法预览。', 503)
+          const config = {
+            ...(await deps.store.preparePolicy(v.config, saved.config.trustedDirs)),
+            ...checkedRules(v),
+          }
+          const env = await deps.previewEnvironment()
+          // Invokes the same classifier as native file calls. Only inspects filesystem metadata;
+          // never enters the dispatch/LLM/approval/grant/audit paths and never writes settings.
+          // Storage is keyed by realpath, but the native gate also checks the original spelling.
+          const predicted = await classify({
+            tool: v.operation,
+            args: { file_path: v.path },
+            workspaceRoot: session.root,
+            cwd: session.root,
+            config,
+            ...env,
+          })
+          if ((await deps.store.load(root)).revision !== rev)
+            throw new SettingsError('设置已变更，请重新载入后再预览。', 409)
+          await confirmProject()
+          const result: RulePreview = {
+            action: predicted.action,
+            code: predicted.code,
+            modelConfigured: config.model !== null,
+            ...(predicted.matchedRule ? { matchedRule: predicted.matchedRule } : {}),
+          }
+          return json(result)
+        }
         if (
           v.op === 'save' &&
-          exact(v, ['op', 'sessionId', 'revision', 'projectRoot', 'config', 'projectPreferences'])
-        )
-          return json({ ...(await deps.store.save(root, rev, v.config, v.projectPreferences)), ...status })
+          (exact(v, saveFields) || exact(v, [...saveFields, 'globalRules', 'projectRules']))
+        ) {
+          const lists = Object.hasOwn(v, 'globalRules') ? checkedRules(v) : undefined
+          return json({
+            ...(await deps.store.save(root, rev, v.config, v.projectPreferences, lists, confirmProject)),
+            ...status,
+          })
+        }
         if (v.op === 'clearGrants' && exact(v, ['op', 'sessionId', 'revision', 'projectRoot']) && root)
-          return json({ ...(await deps.store.clearGrants(root, rev)), ...status })
+          return json({ ...(await deps.store.clearGrants(root, rev, confirmProject)), ...status })
         return invalid()
       } catch (e) {
         return e instanceof SettingsError

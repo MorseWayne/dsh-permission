@@ -19,6 +19,14 @@ export function facts(input: ReviewInput): {scope: string; operation: string} | 
   const write = native && (tool === 'write' || tool === 'edit' || tool === 'apply_patch')
   const remove = native && tool === 'apply_patch'
   switch (guardCode) {
+    // Ordered read rules can request review on a single ordinary native file.
+    // Directory searches and shell reads must not enter this lane by name alone.
+    case 'review_workspace_read':
+    case 'review_trusted_read':
+      if (flags?.length === 1 && flags[0] === tool && ['read','read_image','grep'].includes(tool)) {
+        return {scope: guardCode === 'review_workspace_read' ? 'workspace' : 'owner-trusted directory', operation: 'read one ordinary regular file'}
+      }
+      break
     case 'review_workspace_write': if (write) return {scope: 'workspace', operation: 'bounded file edit or write'}; break
     case 'review_trusted_write': if (write) return {scope: 'owner-trusted directory', operation: 'bounded file edit or write'}; break
     case 'review_workspace_remove': if (remove) return {scope: 'workspace', operation: 'single-file removal or move'}; break

@@ -1,11 +1,13 @@
 import type { Model, Policy, Scenario } from '../shared/config.ts'
+import type { FileRule, RuleSets } from '../shared/rules.ts'
 
 export type { Model, Policy, Scenario }
+export type { RulePreview } from '../shared/rules.ts'
 
 export type TrustedDir = Policy['trustedDirs'][number]
 export type TrustedDirMode = TrustedDir['mode']
 
-export interface SettingsView {
+export interface SettingsView extends RuleSets {
   revision: number
   config: Policy
   projectRoot: string | null
@@ -47,7 +49,7 @@ export interface SettingsLoadRequest {
   sessionId: string | null
 }
 
-export interface SettingsSaveRequest {
+export interface SettingsSaveRequest extends Partial<RuleSets> {
   op: 'save'
   sessionId: string | null
   revision: number
@@ -77,6 +79,16 @@ export interface SettingsAuditRequest {
   sessionId: string | null
 }
 
+export interface SettingsPreviewRequest extends RuleSets {
+  op: 'preview'
+  sessionId: string | null
+  projectRoot: string | null
+  revision: number
+  config: Policy
+  operation: FileRule['operation']
+  path: string
+}
+
 export type SettingsRequest =
   | SettingsLoadRequest
   | SettingsSaveRequest
@@ -84,6 +96,7 @@ export type SettingsRequest =
   | SettingsModelsRequest
   | SettingsTestRequest
   | SettingsAuditRequest
+  | SettingsPreviewRequest
 
 export interface SessionSummaryLike {
   id: string
@@ -104,9 +117,7 @@ export interface PanelInfoLike {
   readonly activePanelId?: string | null
 }
 
-export type SnapshotSelectorHookLike<S> = <T = S>(
-  selector?: (snapshot: S) => T,
-) => T
+export type SnapshotSelectorHookLike<S> = <T = S>(selector?: (snapshot: S) => T) => T
 
 export interface SettingsSectionSlotProps {
   close?: () => void

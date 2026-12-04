@@ -3,16 +3,16 @@ import type {
   PanelInfoLike,
   Policy,
   ReviewerModelOption,
-  Scenario,
   SessionListStateLike,
   SettingsView,
   TrustedDirMode,
 } from './types.ts'
+import type { FileRule, RuleSets } from '../shared/rules.ts'
 
 export const MAX_TRUSTED_DIRS = 32
 export const MAX_PREFERENCE_CHARS = 2048
 
-export interface SettingsDraft {
+export interface SettingsDraft extends RuleSets {
   config: Policy
   projectPreferences: string | null
 }
@@ -30,6 +30,8 @@ export function createDraftFromView(view: SettingsView): SettingsDraft {
   return {
     config: clonePolicy(view.config),
     projectPreferences: view.projectPreferences,
+    globalRules: (view.globalRules ?? []).map((r) => ({ ...r })),
+    projectRules: (view.projectRules ?? []).map((r) => ({ ...r })),
   }
 }
 
@@ -46,6 +48,20 @@ export function isDraftDirty(view: SettingsView | null, draft: SettingsDraft | n
   if (!isSameModel(base.model, next.model)) return true
   if (base.preferences !== next.preferences) return true
   if (view.projectPreferences !== draft.projectPreferences) return true
+  const sameRules = (a: FileRule[], b: FileRule[]) =>
+    a.length === b.length &&
+    a.every(
+      (r, i) =>
+        r.id === b[i]?.id &&
+        r.operation === b[i]?.operation &&
+        r.pattern === b[i]?.pattern &&
+        r.action === b[i]?.action,
+    )
+  if (
+    !sameRules(view.globalRules ?? [], draft.globalRules) ||
+    !sameRules(view.projectRules ?? [], draft.projectRules)
+  )
+    return true
   if (base.trustedDirs.length !== next.trustedDirs.length) return true
   for (let i = 0; i < base.trustedDirs.length; i++) {
     if (
@@ -109,13 +125,7 @@ export function normalizeInputPath(raw: string): string {
   return trimmed
 }
 
-export type TrustedDirValidationError =
-  | 'empty'
-  | 'relative'
-  | 'root'
-  | 'duplicate'
-  | 'limit'
-  | 'control'
+export type TrustedDirValidationError = 'empty' | 'relative' | 'root' | 'duplicate' | 'limit' | 'control'
 
 export function validateNewTrustedDir(
   rawPath: string,
@@ -168,9 +178,7 @@ export function applyModelSelection(
 ): Model | null {
   const decoded = decodeModelKey(encodedKey)
   if (!decoded) return null
-  const option = catalog.find(
-    (item) => item.provider === decoded.provider && item.model === decoded.model,
-  )
+  const option = catalog.find((item) => item.provider === decoded.provider && item.model === decoded.model)
   const keepEffort =
     current &&
     current.provider === decoded.provider &&
@@ -184,17 +192,3 @@ export function applyModelSelection(
     effort: keepEffort,
   }
 }
-
-export interface ScenarioPosture {
-  id: Scenario
-  recommended?: boolean
-  /** Visual balance proportions (summing to 100) for Rule / Model / Human tiers. */
-  tiers: { rule: number; model: number; human: number }
-}
-
-export const SCENARIO_POSTURES: readonly ScenarioPosture[] = [
-  { id: 'balanced', recommended: true, tiers: { rule: 48, model: 32, human: 20 } },
-  { id: 'multi', tiers: { rule: 60, model: 24, human: 16 } },
-  { id: 'strict', tiers: { rule: 24, model: 46, human: 30 } },
-  { id: 'fast', tiers: { rule: 72, model: 14, human: 14 } },
-]

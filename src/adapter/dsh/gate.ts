@@ -23,7 +23,17 @@ export interface GateDependencies extends ChildMarkers {
 }
 
 function refuse(code:string):Extract<PreToolDecision,{kind:'deny'}> {
-  return {kind:'deny',reason:`Tiered approval blocked this operation (${code}). Its body did not run. Narrow the request or ask the user; do not bypass the decision.`,info:{name:'TieredApprovalError',code:`TIERED_${code.toUpperCase()}`}};
+  const rule=/^rule_(project|global)_deny$/.exec(code);
+  const reason=rule ? `An ordered ${rule[1]} file rule denies this operation. Its body did not run. Choose a permitted file or ask the owner to review their file rules; do not bypass this decision.` : `Tiered approval blocked this operation (${code}). Its body did not run. Narrow the request or ask the user; do not bypass the decision.`;
+  return {kind:'deny',reason,info:{name:'TieredApprovalError',code:`TIERED_${code.toUpperCase()}`}};
+}
+
+/** Closed public vocabulary. Never put the user-defined id/pattern in a log,
+ * rejection string or reviewer evidence. Only the effective winning rule is named. */
+function ruleCode(rule:GuardResult['matchedRule']) {
+  if(!rule)return undefined;
+  if(!['project','global'].includes(rule.scope) || !['allow','ask','deny','review'].includes(rule.action))throw Error('Invalid rule evidence');
+  return `rule_${rule.scope}_${rule.action}`;
 }
 
 // These local classifiers use the host filesystem. Do not certify an unrelated
@@ -59,7 +69,7 @@ export function mountGate(ctx:Context,deps:GateDependencies):void {
     const agent=exec.agent;
     if(!agent) return next();
     const signal=AbortSignal.any([exec.signal,lifetime.signal]);
-    const deny=(code:string,source:Source):PreToolDecision=>{audit(exec,code,'deny',source);return refuse(code);};
+    const deny=(code:string,source:Source,auditCode=code):PreToolDecision=>{audit(exec,auditCode,'deny',source);return refuse(code);};
     const cancel=():PreToolDecision=>{audit(exec,'cancelled','cancel','system');return {kind:'cancel'};};
     let covered:boolean;
     try {covered=selected(agent);} catch {return deny('scope_unavailable','system');}
@@ -88,24 +98,25 @@ export function mountGate(ctx:Context,deps:GateDependencies):void {
         return !local && r.action!=='deny' ? {action:'ask',code:'unverified_execution_world',summary:'The producer or execution filesystem is not verified as local.'} : r;
       };
       const raw=await fact();
-      if(raw.action==='deny') return deny(raw.code,'guard');
-      let action=raw.action, source:Source='guard', code=raw.code, explanation=raw.summary;
+      const rule=raw.matchedRule, matched=ruleCode(rule);
+      if(raw.action==='deny') return deny(matched??raw.code,'guard');
+      let action=raw.action, source:Source='guard', code=matched??raw.code, explanation=raw.summary;
       const parent=body.getStore();
       const nested=Boolean(parent && producer && !parent.ended && !parent.nestedUsed && sameDelegation(parent.exec,exec));
-      if(nested && parent && owner.nativeModel(producer!,a.provider)) {
+      if(!rule && nested && parent && owner.nativeModel(producer!,a.provider)) {
         parent.nestedUsed=true;
         if(!await parent.valid()) return deny('stale_delegation','system');
         action='allow';source='transport';code='same_delegation';
-      } else if(transparent) { action='allow';source='transport';code='ptc_literal_binding'; }
-      else if(producer && orchestration.has(exec.name)) { action='allow';code='native_coordination'; }
-      else if(target || managed) {action='allow';code='protected_native_delegation';}
-      const grant=local && deps.hasGrant && deps.remember ? await readGrant(exec,raw,cwd,root,hash) : undefined;
+      } else if(!rule && transparent) { action='allow';source='transport';code='ptc_literal_binding'; }
+      else if(!rule && producer && orchestration.has(exec.name)) { action='allow';code='native_coordination'; }
+      else if(!rule && (target || managed)) {action='allow';code='protected_native_delegation';}
+      const grant=!rule && local && deps.hasGrant && deps.remember ? await readGrant(exec,raw,cwd,root,hash) : undefined;
       if(action==='ask' && grant && await deps.hasGrant?.(root,grant)) {action='allow';source='remember';}
       if(action==='review') {
         source='model';
         try {
           const v=config.model && deps.reviewer && await deps.reviewer.review(config.model,{sessionId:agent.id,category:raw.code,guardCode:raw.code,tool:exec.name,flags:raw.segments,preferences:config.preferences,signal});
-          if(v?.decision==='deny') return deny('review_denied','model');
+          if(v?.decision==='deny') return deny('review_denied','model',matched);
           action=v?.decision==='allow'?'allow':'ask';
           if(action==='ask') explanation += !config.model?' No review model selected. / 未选择审批模型。':v?.reason?.includes('timed out')?' Review timed out. / 模型审批超时。':' The reviewer could not approve this operation. / 模型未能批准此操作。';
         } catch {action='ask';explanation+=' Model unavailable. / 审批模型不可用。';}
@@ -115,22 +126,27 @@ export function mountGate(ctx:Context,deps:GateDependencies):void {
       // short-circuits this one never gets a dispatch receipt (checked by guard).
       const downstream=await next();
       if(downstream.kind==='deny' || downstream.kind==='cancel') return downstream;
+      const liveScope=()=>!signal.aborted && selected(agent) && ctx.workingDirectory.get(agent.session)===cwd &&
+        owner.owner(exec)===producer && owner.transport(exec)===transparent && owner.local(exec)===local && delegation()===managed &&
+        (!target || (ctx.agents.get(target.id)===target && selected(target) && !!producer && owner.nativeModel(producer,activeModel(target))));
       const valid=async()=>{
-        if(signal.aborted || !selected(agent) || ctx.workingDirectory.get(agent.session)!==cwd || owner.owner(exec)!==producer || owner.transport(exec)!==transparent || owner.local(exec)!==local || digest(await deps.getConfig(root))!==hash || delegation()!==managed || await destination()!==target) return false;
+        if(!liveScope() || await destination()!==target) return false;
         const current=await fact();
         if(digest(current)!==digest(raw)) return false;
         if(grant && (await readGrant(exec,current,cwd,root,hash)!==grant || (source==='remember' && !await deps.hasGrant?.(root,grant)))) return false;
-        return !signal.aborted && selected(agent) && ctx.workingDirectory.get(agent.session)===cwd;
+        // The filesystem walk and grant check can outlive a rule edit. Read the
+        // effective policy last; no further async work before checking live scope.
+        return digest(await deps.getConfig(root))===hash && liveScope();
       };
       let human=false, persist=false;
       if(action==='ask') {
         if(!await valid()) return deny('policy_changed','system');
         source='human';
-        const details=preview(exec,cwd,explanation,!!grant,raw.segments,code);
-        const decision=await ask(exec,code,details,!!grant,signal);
+        const details=preview(exec,cwd,explanation,!!grant,raw.segments,raw.code);
+        const decision=await ask(exec,code,details,!!grant,signal,rule);
         if(signal.aborted || decision.outcome==='cancelled') return cancel();
         if(decision.chosen==='once'||decision.chosen==='remember'||decision.chosen==='reject') deps.reviewer?.humanDecision(agent.id,decision.chosen==='reject'?'deny':'allow');
-        if(decision.outcome!=='allowed-once') return deny(decision.outcome==='rejected'?'approval_rejected':'approval_unavailable','human');
+        if(decision.outcome!=='allowed-once') return deny(decision.outcome==='rejected'?'approval_rejected':'approval_unavailable','human',matched);
         human=true; persist=decision.chosen==='remember';
       }
       if(!await valid()) return signal.aborted?cancel():deny('policy_changed','system');

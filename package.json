@@ -1,7 +1,15 @@
 {
   "name": "@morsewayne/dsh-permission",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Tiered approvals for local development in DeepSeek Harness.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MorseWayne/dsh-permission.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.js",

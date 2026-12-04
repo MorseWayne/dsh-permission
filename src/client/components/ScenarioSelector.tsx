@@ -1,7 +1,7 @@
 import type { KeyboardEvent } from 'react'
 import type { LocaleKey } from '../i18n.ts'
-import { SCENARIO_POSTURES } from '../state.ts'
 import type { Scenario } from '../types.ts'
+import { ScenarioIcon } from './Icons.tsx'
 
 export interface ScenarioSelectorProps {
   idPrefix: string
@@ -10,6 +10,13 @@ export interface ScenarioSelectorProps {
   t: (key: LocaleKey, params?: Record<string, string | number>) => string
   onSelect: (scenario: Scenario) => void
 }
+
+const SCENARIOS: ReadonlyArray<{ id: Scenario; isDefault?: boolean }> = [
+  { id: 'balanced', isDefault: true },
+  { id: 'multi' },
+  { id: 'strict' },
+  { id: 'fast' },
+]
 
 export function ScenarioSelector({
   idPrefix,
@@ -22,16 +29,20 @@ export function ScenarioSelector({
 
   function handleKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     if (disabled) return
-    const count = SCENARIO_POSTURES.length
+    const count = SCENARIOS.length
     let nextIndex: number | null = null
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
       nextIndex = (index + 1) % count
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
       nextIndex = (index - 1 + count) % count
+    } else if (event.key === 'Home') {
+      nextIndex = 0
+    } else if (event.key === 'End') {
+      nextIndex = count - 1
     }
     if (nextIndex !== null) {
       event.preventDefault()
-      onSelect(SCENARIO_POSTURES[nextIndex]!.id)
+      onSelect(SCENARIOS[nextIndex]!.id)
       const group = event.currentTarget.parentElement
       const target = group?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIndex]
       target?.focus()
@@ -47,77 +58,34 @@ export function ScenarioSelector({
         <p className="dp-section-desc">{t('scenario.desc')}</p>
       </div>
 
-      <div className="dp-scenario-grid" role="radiogroup" aria-labelledby={titleId}>
-        {SCENARIO_POSTURES.map((posture, index) => {
-          const selected = scenario === posture.id
-          const titleKey = `scenario.${posture.id}.title` as LocaleKey
-          const descKey = `scenario.${posture.id}.desc` as LocaleKey
+      <div className="dp-mode-strip" role="radiogroup" aria-labelledby={titleId}>
+        {SCENARIOS.map((item, index) => {
+          const selected = scenario === item.id
+          const titleKey = `scenario.${item.id}.title` as LocaleKey
+          const shortKey = `scenario.${item.id}.short` as LocaleKey
           return (
             <button
-              key={posture.id}
+              key={item.id}
               type="button"
               role="radio"
               aria-checked={selected}
               tabIndex={selected ? 0 : -1}
               disabled={disabled}
-              className="dp-scenario-card"
-              data-scenario={posture.id}
-              onClick={() => onSelect(posture.id)}
+              className="dp-mode-option"
+              data-scenario={item.id}
+              onClick={() => onSelect(item.id)}
               onKeyDown={(e) => handleKeyDown(e, index)}
             >
-              <div className="dp-scenario-head">
-                <span className="dp-scenario-name-wrap">
-                  <span className="dp-radio-ring" aria-hidden={true}>
-                    <span className="dp-radio-dot" />
-                  </span>
-                  <span className="dp-scenario-name">{t(titleKey)}</span>
+              <span className="dp-mode-top">
+                <span className="dp-mode-lead">
+                  <ScenarioIcon scenario={item.id} size={15} className="dp-mode-icon" />
+                  <span className="dp-mode-name">{t(titleKey)}</span>
                 </span>
-                {posture.recommended ? (
-                  <span className="dp-rec-tag">{t('scenario.balanced.badge')}</span>
+                {item.isDefault ? (
+                  <span className="dp-mode-default">{t('scenario.balanced.badge')}</span>
                 ) : null}
-              </div>
-
-              <p className="dp-scenario-desc">{t(descKey)}</p>
-
-              <div className="dp-posture-meter" aria-hidden={true}>
-                <div className="dp-posture-bar">
-                  <span
-                    className="dp-posture-seg-rule"
-                    style={{ width: `${posture.tiers.rule}%` }}
-                  />
-                  <span
-                    className="dp-posture-seg-model"
-                    style={{ width: `${posture.tiers.model}%` }}
-                  />
-                  <span
-                    className="dp-posture-seg-human"
-                    style={{ width: `${posture.tiers.human}%` }}
-                  />
-                </div>
-                <div className="dp-posture-legend">
-                  <span className="dp-legend-item">
-                    <span
-                      className="dp-legend-swatch"
-                      style={{ background: 'var(--dsw-alias-state-success-primary)' }}
-                    />
-                    {t('scenario.meter.rule')}
-                  </span>
-                  <span className="dp-legend-item">
-                    <span
-                      className="dp-legend-swatch"
-                      style={{ background: 'var(--dsw-alias-brand-primary)' }}
-                    />
-                    {t('scenario.meter.model')}
-                  </span>
-                  <span className="dp-legend-item">
-                    <span
-                      className="dp-legend-swatch"
-                      style={{ background: 'var(--dsw-alias-state-warn-primary)' }}
-                    />
-                    {t('scenario.meter.human')}
-                  </span>
-                </div>
-              </div>
+              </span>
+              <span className="dp-mode-short">{t(shortKey)}</span>
             </button>
           )
         })}

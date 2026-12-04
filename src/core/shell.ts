@@ -5,6 +5,7 @@ import { decomposeCommand, isDestructiveSegment } from './vendor/permgate.mjs'
 import { PathGate, protectedPath, sensitiveName } from './paths.ts'
 import type { GuardInput, GuardResult } from './guard-types.ts'
 import { decision, stronger } from './guard-types.ts'
+import { FileRules } from './guard-rules.ts'
 
 const opaque = () => decision('ask', 'opaque_shell', 'The command has unbounded effects; explicit human approval is required.')
 const destructive = () => decision('deny', 'dangerous_shell', 'A destructive, privileged, or remote execution operation was identified.')
@@ -68,6 +69,7 @@ export async function shellDecision(input: GuardInput, paths: PathGate): Promise
   if (wd.kind !== 'directory' || wd.scope === 'outside' || !await standardExecutable('bash')) return opaque()
   const labels: string[] = []
   let result = safe()
+  let rules: FileRules | undefined
   for (const [i, s] of parsed.segments.entries()) {
     if (s.opaque || s.dynamic || s.readTargets.length || s.writeTargets.length || s.op !== (i ? '&&' : 'start')) return opaque()
     const [name, ...args] = s.words
@@ -98,9 +100,13 @@ export async function shellDecision(input: GuardInput, paths: PathGate): Promise
     }
     if (name === 'wc' && ['-l', '-c', '-w'].includes(args[0] ?? '')) args.shift()
     if (args.length !== 1 || args[0]!.startsWith('-')) return opaque()
-    const t = await paths.inspect(args[0], false, wd.abs)
+    const t = await paths.inspect(args[0], false, wd.lexical)
     if ('action' in t) return t
     if (t.kind !== 'file') return opaque()
+    rules ??= new FileRules(input.config, paths)
+    const restriction = await rules.restrictRead(t)
+    if (restriction?.action === 'deny') return restriction
+    if (restriction) result = stronger(result, restriction)
     if (t.scope === 'outside') {
       const gray = raw.length === 1 && await paths.adjacentProject(t)
       result = stronger(result, gray ? decision('review', 'review_shell_read', 'Read one ordinary file in a neighboring project with a bounded command.') : opaque())

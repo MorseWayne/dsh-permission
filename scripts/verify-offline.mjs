@@ -39,6 +39,11 @@ async function fixture() {
     }
     await writeFile(join(profile,'package.json'),JSON.stringify({private:true,dependencies,dsh:{profile:{bundles}}}))
     await writeFile(join(work,'demo.txt'),'offline body ran\n'); await writeFile(join(work,'.env'),'DUMMY_OFFLINE_FIXTURE=1\n')
+    // Released v1 state includes real preferences and a harmless inert grant to detect migration data loss.
+    const stateDir=join(tmp,'dsh-home','dsh-permission'); await mkdir(stateDir,{mode:0o700})
+    await writeFile(join(stateDir,'config.json'),JSON.stringify({version:1,revision:17,
+      config:{scenario:'balanced',model:null,trustedDirs:[],preferences:'existing global preference'},
+      projects:[{root:work,preferences:'existing project preference',grants:['1'.repeat(64)]}]}),{mode:0o600})
     // No inherited DSH_*, credential or proxy environment. Both HOME and cwd are disposable.
     const env={PATH:process.env.PATH,HOME:join(tmp,'home'),DSH_HOME:join(tmp,'dsh-home'),DSH_INSTALL_DIR:install,DSH_TELEMETRY_DISABLED:'1',DSH_OFFLINE_ROUTER:router?'1':'0'}
     for(const phase of ['native','ptc']) {
@@ -89,8 +94,9 @@ async function exercise(phase) {
     }
     const success=r=>assert.equal(r.isError,false,JSON.stringify(r)), denied=(r,code)=>{assert.equal(r.isError,true,JSON.stringify(r));assert.match(JSON.stringify(r),code)}
     const asks=[]; let allow=false
-    ctx.on('user-questions/request',async request=>{
+    ctx.on('user-questions/request',async (request,next)=>{
       const [q]=request.questions; assert.equal(q.intent.kind,'approval'); asks.push(q.detail)
+      if(allow===null) return next() // deliberately no human answer provider
       return {answers:[{id:q.id,selected:[allow?q.intent.approve:q.intent.reject]}]}
     })
     if (phase==='native') {
@@ -119,23 +125,30 @@ async function exercise(phase) {
       success(await call(root,'read',{file_path:'.env'})); assert.equal(asks.length,2)
       const ordinary=await childOfRoot('ordinary-child');presets.set(root.session,tiered)
       success(await call(ordinary,'read',{file_path:'.env'}))
+      console.log('PASS installed DSH Loader: catalog/default/Auto, opt-in/out, static native read, protected read, no-reviewer human reject/allow, child scope pinned')
+      const {verifyClient}=await import('./verify-offline-client.mjs')
+      const {verifySettings}=await import('./verify-offline-settings.mjs')
+      const controls={call:(name,args)=>call(root,name,args),answer:choice=>{allow=choice},questionCount:()=>asks.length,
+        lastQuestion:()=>asks.at(-1),LlmAdapter:req('@deepseek-ai/dsh-llm').LlmAdapter}
+      await verifyClient(req,createRequire(join(process.env.DSH_HOME,'profiles',profileName,'package.json')),pkg,createClient=>verifySettings(ctx,root,tiered,createClient,controls))
       if(process.env.DSH_OFFLINE_ROUTER==='1') {
         presets.set(root.session,tiered)
         const {verifyTeam}=await import('./verify-offline-router.mjs')
         await verifyTeam(ctx,req,root,call,choice=>{allow=choice})
       }
-      console.log('PASS installed DSH Loader: catalog/default/Auto, opt-in/out, static native read, protected read, no-reviewer human reject/allow, child scope pinned')
-      const {verifyClient}=await import('./verify-offline-client.mjs')
-      const {verifySettings}=await import('./verify-offline-settings.mjs')
-      await verifyClient(req,createRequire(join(process.env.DSH_HOME,'profiles',profileName,'package.json')),pkg,createClient=>verifySettings(ctx,root,tiered,createClient))
     } else {
       // Read the same JSONL from a fresh DSH process: parent is deliberately not resumed.
       const h=await ctx.agents.resume({resumeSessionId:'offline-child',agentOptions:{provider:'offline',model:'none'}}); handles.push(h)
       const child=h.agent
+      const {checkRestoredRules}=await import('./verify-offline-rules.mjs');await checkRestoredRules(ctx,child.id)
       assert.deepEqual(ToolStep.capture(ctx.tools,child).declarations.map(x=>x.name),['run_code'])
       const run=code=>call(child,'run_code',{description:'Check isolated fixture',code})
       const good=await run('inspect(await tools.read({"file_path":"demo.txt"}))');success(good);assert.match(JSON.stringify(good),/offline body ran/)
       const bad=await run('inspect(await tools.read({"file_path":".env"}))');assert.match(JSON.stringify(bad),/protected_path/i);assert.doesNotMatch(JSON.stringify(bad),/DUMMY_OFFLINE_FIXTURE/)
+      // The root's one-shot write and its JS identity are long gone. The restored child's
+      // native approval policy is still never; its ordinary-file write must now hit the saved rule.
+      const inheritedRule=await run('inspect(await tools.write({"file_path":"deploy/foo","content":"must not run after restart"}))')
+      assert.match(JSON.stringify(inheritedRule),/approval_rejected/i);assert.equal(await readFile('deploy/foo','utf8'),'authorized release payload')
       const opaque=await run('inspect(42)');denied(opaque,/approval_rejected/i);assert.equal(asks.length,0)
       const plain=await ctx.agents.resume({resumeSessionId:'ordinary-child',agentOptions:{provider:'offline',model:'none'}});handles.push(plain)
       assert.equal(ctx.approval.overrideOf(plain.agent.session),'never')

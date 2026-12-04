@@ -73,7 +73,7 @@ export function childScope(ctx:Context, markers:ChildMarkers, body:AsyncLocalSto
 
 export async function readGrant(exec:ToolExecution,result:GuardResult,cwd:string,root:string,policyHash:string) {
   const a=fields(exec.arguments);
-  if (exec.agent?.session.header.origin === 'subagent' || exec.name !== 'read' || result.action !== 'ask' || result.code !== 'outside_read' || !result.rememberable || typeof a.file_path !== 'string' || Object.keys(a).some(k=>!['file_path','offset','limit'].includes(k))) return;
+  if (result.matchedRule || exec.agent?.session.header.origin === 'subagent' || exec.name !== 'read' || result.action !== 'ask' || result.code !== 'outside_read' || !result.rememberable || typeof a.file_path !== 'string' || Object.keys(a).some(k=>!['file_path','offset','limit'].includes(k))) return;
   try {
     const absolute = isAbsolute(a.file_path) ? a.file_path : `${cwd}${sep}${a.file_path}`;
     const physical = await realpath(absolute);

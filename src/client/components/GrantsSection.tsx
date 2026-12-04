@@ -1,4 +1,5 @@
 import type { LocaleKey } from '../i18n.ts'
+import { AlertIcon, CheckIcon } from './Icons.tsx'
 
 export interface GrantsSectionProps {
   grantCount: number
@@ -26,9 +27,9 @@ export function GrantsSection({
   if (grantCount <= 0 && !message) return null
 
   return (
-    <div className="dp-subblock" data-testid="dp-grants-section">
+    <section className="dp-section dp-section-divider" data-testid="dp-grants-section">
       <div className="dp-section-head">
-        <h4 className="dp-section-title">{t('grants.title')}</h4>
+        <h3 className="dp-section-title">{t('grants.title')}</h3>
         <p className="dp-section-desc">{t('grants.desc')}</p>
       </div>
 
@@ -39,6 +40,7 @@ export function GrantsSection({
           role="status"
           aria-live="polite"
         >
+          <CheckIcon size={14} />
           <span>{message}</span>
         </div>
       ) : null}
@@ -46,7 +48,10 @@ export function GrantsSection({
       {grantCount > 0 ? (
         confirming ? (
           <div className="dp-confirm-strip" role="alert">
-            <span className="dp-note">{t('grants.confirmPrompt', { count: grantCount })}</span>
+            <span className="dp-confirm-copy">
+              <AlertIcon size={14} className="dp-danger-icon" />
+              <span>{t('grants.confirmPrompt', { count: grantCount })}</span>
+            </span>
             <div className="dp-btn-group">
               <button
                 type="button"
@@ -68,7 +73,7 @@ export function GrantsSection({
           </div>
         ) : (
           <div className="dp-grants-row">
-            <span className="dp-note">{t('grants.count', { count: grantCount })}</span>
+            <span className="dp-grants-count">{t('grants.count', { count: grantCount })}</span>
             <button
               type="button"
               className="dp-btn dp-btn-sm dp-btn-danger"
@@ -80,6 +85,6 @@ export function GrantsSection({
           </div>
         )
       ) : null}
-    </div>
+    </section>
   )
 }

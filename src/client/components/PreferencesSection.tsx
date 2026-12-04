@@ -1,5 +1,6 @@
 import type { LocaleKey } from '../i18n.ts'
 import { MAX_PREFERENCE_CHARS } from '../state.ts'
+import { InfoIcon } from './Icons.tsx'
 
 export interface PreferencesSectionProps {
   idPrefix: string
@@ -24,6 +25,7 @@ export function PreferencesSection({
   onToggleProjectOverride,
   onProjectChange,
 }: PreferencesSectionProps) {
+  const titleId = `${idPrefix}-prefs-title`
   const globalPrefId = `${idPrefix}-global-pref`
   const projectPrefId = `${idPrefix}-project-pref`
   const globalTooLong = globalPreferences.length > MAX_PREFERENCE_CHARS
@@ -31,18 +33,23 @@ export function PreferencesSection({
     projectPreferences !== null && projectPreferences.length > MAX_PREFERENCE_CHARS
 
   return (
-    <div className="dp-subblock">
+    <section className="dp-section dp-section-divider" aria-labelledby={titleId}>
       <div className="dp-section-head">
-        <h4 className="dp-section-title">{t('prefs.title')}</h4>
+        <h3 className="dp-section-title" id={titleId}>
+          {t('prefs.title')}
+        </h3>
         <p className="dp-section-desc">{t('prefs.desc')}</p>
       </div>
 
-      <p className="dp-note dp-note-warn">{t('prefs.disclosure')}</p>
+      <p className="dp-callout-note">
+        <InfoIcon size={14} className="dp-callout-icon" />
+        <span>{t('prefs.disclosure')}</span>
+      </p>
 
       <div className="dp-field">
         <label className="dp-label" htmlFor={globalPrefId}>
           <span>{t('prefs.globalLabel')}</span>
-          <span>
+          <span className="dp-count">
             {t('prefs.charCount', {
               used: globalPreferences.length,
               max: MAX_PREFERENCE_CHARS,
@@ -93,7 +100,7 @@ export function PreferencesSection({
             <div className="dp-field">
               <label className="dp-label" htmlFor={projectPrefId}>
                 <span>{t('prefs.projectOverrideLabel')}</span>
-                <span>
+                <span className="dp-count">
                   {t('prefs.charCount', {
                     used: projectPreferences.length,
                     max: MAX_PREFERENCE_CHARS,
@@ -120,6 +127,6 @@ export function PreferencesSection({
       ) : (
         <p className="dp-note">{t('prefs.projectNoSession')}</p>
       )}
-    </div>
+    </section>
   )
 }

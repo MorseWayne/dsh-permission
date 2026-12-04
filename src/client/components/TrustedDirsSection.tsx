@@ -32,17 +32,20 @@ export function TrustedDirsSection({
   onRemove,
 }: TrustedDirsSectionProps) {
   const inputId = `${idPrefix}-trusted-dir-input`
+  const titleId = `${idPrefix}-trusted-dirs-title`
   const atLimit = dirs.length >= MAX_TRUSTED_DIRS
 
   return (
-    <div className="dp-subblock">
+    <section className="dp-section dp-section-divider" aria-labelledby={titleId}>
       <div className="dp-section-head">
-        <h4 className="dp-section-title">{t('trustedDirs.title')}</h4>
+        <h3 className="dp-section-title" id={titleId}>
+          {t('trustedDirs.title')}
+        </h3>
         <p className="dp-section-desc">{t('trustedDirs.desc')}</p>
       </div>
 
       {dirs.length === 0 ? (
-        <p className="dp-note">{t('trustedDirs.empty')}</p>
+        <p className="dp-empty-note">{t('trustedDirs.empty')}</p>
       ) : (
         <ul className="dp-dir-list">
           {dirs.map((dir, index) => (
@@ -135,6 +138,6 @@ export function TrustedDirsSection({
           {error}
         </p>
       ) : null}
-    </div>
+    </section>
   )
 }

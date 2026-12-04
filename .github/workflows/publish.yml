@@ -1,0 +1,85 @@
+name: Publish to npm
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+concurrency:
+  group: npm-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'MorseWayne/dsh-permission' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      channel: ${{ steps.version.outputs.channel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check release tag and main ancestry
+        id: version
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          channel=$(node scripts/check-release.mjs "$GITHUB_REF_NAME")
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - name: Install pinned package manager and test host
+        run: |
+          # DSH's file sandbox gives workers a private /tmp. Keep the host executable outside it.
+          prefix=$(mktemp -d "$HOME/dsh-release-tools-XXXXXXXX")
+          npm install --global --prefix "$prefix" --ignore-scripts --no-audit --no-fund pnpm@11.0.9 @deepseek-ai/dsh@0.2.3-alpha.3
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "DSH_INSTALL_DIR=$prefix/lib/node_modules/@deepseek-ai/dsh" >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: npm run check
+      - run: npm run test:offline
+      - name: Pack once and verify public contents
+        run: |
+          mkdir "$RUNNER_TEMP/npm-package"
+          npm pack --json --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-package" > "$RUNNER_TEMP/pack.json"
+          node scripts/check-release.mjs "$GITHUB_REF_NAME" "$RUNNER_TEMP/pack.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Publish the verified archive; no checkout, install, rebuild or package scripts here.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org/
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package
+      - name: Publish verified archive
+        env:
+          DIST_TAG: ${{ needs.verify.outputs.channel }}
+          # Optional bootstrap credential for the first release; remove after enabling OIDC.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -- "$RUNNER_TEMP"/npm-package/*.tgz
+          test "$#" -eq 1 && test -f "$1" || exit 1
+          npm publish "$1" --access public --tag "$DIST_TAG" --provenance --ignore-scripts --registry=https://registry.npmjs.org/
